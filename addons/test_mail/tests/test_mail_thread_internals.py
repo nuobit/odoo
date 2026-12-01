@@ -176,6 +176,71 @@ class TestDiscuss(TestMailCommon, TestRecipients):
         messages = self.env['mail.message'].with_user(user2).message_fetch(domain=[['needaction', '=', True]])
         self.assertEqual(len(messages), 2)
 
+    def test_needaction_search_message_ids(self):
+        """ The needaction search gives the message search the user's own message
+        ids, never a subquery on notifications, whose plan PostgreSQL may turn into
+        a scan of the whole message table to fill a page. """
+        message_read = self.test_record.with_user(self.user_admin).message_post(body='Message read', partner_ids=[self.partner_employee.id])
+        message_unread = self.test_record.with_user(self.user_admin).message_post(body='Message unread', partner_ids=[self.partner_employee.id])
+        message_read.with_user(self.user_employee).set_message_done()
+
+        Message = self.env['mail.message'].with_user(self.user_employee)
+        self.assertEqual(Message._search_needaction('=', True), [('id', 'in', [message_unread.id])])
+        self.assertEqual(Message._search_needaction('=', False), [('id', 'in', [message_read.id])])
+        self.assertEqual(Message._search_needaction('!=', True), [('id', 'in', [message_read.id])])
+
+    def test_needaction_search_no_notification(self):
+        """ A user without any notification gets an empty list of ids, and so an
+        empty Inbox. """
+        Message = self.env['mail.message'].with_user(self.user_employee)
+        self.assertEqual(Message._search_needaction('=', True), [('id', 'in', [])])
+        self.assertEqual(Message.message_fetch(domain=[['needaction', '=', True]]), [])
+
+    def test_inbox_history_message_fetch_pages(self):
+        """ Inbox and History pages hold the user's own messages, newest first,
+        the older ones on the next pages, and no message of another user. """
+        user_other = self.env['res.users'].create({'login': 'user_other', 'name': 'User Other', 'notification_type': 'inbox'})
+        messages = self.env['mail.message']
+        for index in range(4):
+            messages |= self.test_record.with_user(self.user_admin).message_post(body='Message %s' % index, partner_ids=[self.partner_employee.id])
+        # the newest message is another user's: it never shows on the employee's pages
+        self.test_record.with_user(self.user_admin).message_post(body='Message other', partner_ids=[user_other.partner_id.id])
+        (messages[0] | messages[2]).with_user(self.user_employee).set_message_done()
+
+        Message = self.env['mail.message'].with_user(self.user_employee)
+        inbox = Message.message_fetch(domain=[['needaction', '=', True]], limit=1)
+        self.assertEqual([message['id'] for message in inbox], [messages[3].id])
+        inbox = Message.message_fetch(domain=[['needaction', '=', True], ['id', '<', messages[3].id]], limit=1)
+        self.assertEqual([message['id'] for message in inbox], [messages[1].id])
+        inbox = Message.message_fetch(domain=[['needaction', '=', True], ['id', '<', messages[1].id]], limit=1)
+        self.assertEqual(inbox, [])
+        history = Message.message_fetch(domain=[['needaction', '=', False]], limit=1)
+        self.assertEqual([message['id'] for message in history], [messages[2].id])
+        history = Message.message_fetch(domain=[['needaction', '=', False], ['id', '<', messages[2].id]], limit=1)
+        self.assertEqual([message['id'] for message in history], [messages[0].id])
+
+    def test_mark_all_as_read_needaction_domain(self):
+        """ Mark all as read, with the Inbox domain, marks the user's unread
+        messages and no other user's. """
+        user_other = self.env['res.users'].create({'login': 'user_other', 'name': 'User Other', 'notification_type': 'inbox'})
+        message_1 = self.test_record.with_user(self.user_admin).message_post(body='Message 1', partner_ids=[self.partner_employee.id, user_other.partner_id.id])
+        message_2 = self.test_record.with_user(self.user_admin).message_post(body='Message 2', partner_ids=[self.partner_employee.id])
+
+        Message = self.env['mail.message'].with_user(self.user_employee)
+        self.assertEqual(Message.mark_all_as_read(domain=[['needaction', '=', True]]), [message_2.id, message_1.id])
+        self.assertEqual(Message.message_fetch(domain=[['needaction', '=', True]]), [])
+        inbox_other = self.env['mail.message'].with_user(user_other).message_fetch(domain=[['needaction', '=', True]])
+        self.assertEqual([message['id'] for message in inbox_other], [message_1.id])
+
+    def test_message_needaction_thread_search(self):
+        """ The «Unread Messages» filter of documents finds the documents holding
+        an unread message of the user, through the same search. """
+        self.env['mail.test.simple'].with_context(self._test_context).create({'name': 'Test Other', 'email_from': 'other@example.com'})
+        self.test_record.with_user(self.user_admin).message_post(body='Message', partner_ids=[self.partner_employee.id])
+
+        records = self.env['mail.test.simple'].with_user(self.user_employee).search([('message_needaction', '=', True)])
+        self.assertEqual(records, self.test_record)
+
     def test_notification_has_error_filter(self):
         """Ensure message_has_error filter is only returning threads for which
         the current user is author of a failed message."""
