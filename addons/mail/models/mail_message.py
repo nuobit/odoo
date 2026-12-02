@@ -162,8 +162,16 @@ class Message(models.Model):
     @api.model
     def _search_needaction(self, operator, operand):
         is_read = False if operator == '=' and operand else True
-        notification_ids = self.env['mail.notification']._search([('res_partner_id', '=', self.env.user.partner_id.id), ('is_read', '=', is_read)])
-        return [('notification_ids', 'in', notification_ids)]
+        Notification = self.env['mail.notification']
+        notification_query = Notification._search([('res_partner_id', '=', self.env.user.partner_id.id), ('is_read', '=', is_read)])
+        # Return the message ids themselves, not a subquery on notifications: with
+        # a subquery, PostgreSQL may scan the whole message table backward to fill
+        # a page (ORDER BY id DESC LIMIT) when it overestimates how many
+        # notifications the user has, which takes seconds on large databases.
+        Notification.flush(['mail_message_id'])
+        query_str, params = notification_query.select('"%s"."mail_message_id"' % Notification._table)
+        self.env.cr.execute(query_str, params)
+        return [('id', 'in', [row[0] for row in self.env.cr.fetchall()])]
 
     def _compute_has_error(self):
         error_from_notification = self.env['mail.notification'].sudo().search([
